@@ -39,6 +39,9 @@ struct Worker {
 
 impl Worker {
     fn spawn(name: &str, on_line: impl Fn(Value) + Send + 'static, on_exit: impl FnOnce(i32) + Send + 'static) -> Result<Worker, String> {
+        // What the worker says ends up in listeners that start tasks (suggestions, the second pass's time limit, the
+        // reconnect), so the thread that reads it runs inside the runtime this was called from.
+        let runtime = tokio::runtime::Handle::current();
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
         let mut cmd = Command::new(exe);
         cmd.arg("--asr-worker").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
@@ -61,6 +64,7 @@ impl Worker {
         });
         let waiter = child.clone();
         std::thread::spawn(move || {
+            let _in_runtime = runtime.enter();
             for line in BufReader::new(stdout).lines() {
                 let Ok(line) = line else { break };
                 if let Ok(v) = serde_json::from_str::<Value>(&line) {
@@ -345,5 +349,30 @@ impl TranscriptionSocket for Arc<LocalAsrSocket> {
         if let Some(c) = self.child.lock().unwrap().take() {
             c.stop();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What the worker says ends up in listeners that start tasks (suggestions, the second pass's time limit, the
+    /// reconnect): without a runtime on that thread the first one panics and takes the transcript down with it.
+    /// Here the worker is this test program, which refuses the argument and exits: its callback runs all the same.
+    #[tokio::test]
+    async fn worker_callbacks_can_start_tasks() {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let _worker = Worker::spawn(
+            "test",
+            |_| {},
+            move |_| {
+                tokio::spawn(async move {
+                    let _ = tx.send(());
+                });
+            },
+        )
+        .unwrap();
+        let ran = tokio::time::timeout(Duration::from_secs(20), rx).await.expect("the worker did not exit");
+        assert!(ran.is_ok(), "the callback's task never ran");
     }
 }
