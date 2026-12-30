@@ -51,6 +51,8 @@ struct State {
     reconnect_pending: bool,
     segments: Vec<Segment>,
     pending: HashMap<String, Vec<Segment>>,
+    /// Per channel, the words still being heard: replaced as they grow, gone once their final text arrives.
+    live: HashMap<String, Segment>,
     last_utterance: Option<Utterance>,
     engine_key: String,
     opening: bool,
@@ -149,6 +151,23 @@ impl RecordingSession {
 
     pub fn last(&self) -> Option<Utterance> {
         self.state.lock().unwrap().last_utterance.clone()
+    }
+
+    /// The transcript plus the words still being heard. What the user asks about is usually the sentence just said,
+    /// and that is final only seconds later (half a minute when someone talks without a pause).
+    fn transcript_so_far(&self) -> String {
+        let st = self.state.lock().unwrap();
+        let mut live: Vec<Segment> = st.live.values().cloned().collect();
+        live.sort_by(|a, b| a.timestamp.total_cmp(&b.timestamp));
+        format_transcript(&[st.segments.clone(), live].concat())
+    }
+
+    /// The last thing heard, finished or not.
+    fn last_so_far(&self) -> Option<Utterance> {
+        let st = self.state.lock().unwrap();
+        let Some((key, live)) = st.live.iter().max_by(|a, b| a.1.timestamp.total_cmp(&b.1.timestamp)) else { return st.last_utterance.clone() };
+        let parts = st.pending.get(key).into_iter().flatten().chain([live]);
+        Some(Utterance { text: parts.map(|s| s.text.as_str()).collect::<Vec<_>>().join(" "), speaker: live.speaker, channel: live.channel.clone(), timestamp: live.timestamp })
     }
 
     pub async fn start(&self) -> Result<Value, String> {
@@ -371,6 +390,7 @@ impl RecordingSession {
             if let Some(old) = st.socket.take() {
                 old.close();
             }
+            st.live.clear();
             st.generation += 1;
             st.generation
         };
@@ -464,13 +484,15 @@ impl RecordingSession {
 
     fn on_transcript(&self, event: TranscriptEvent) {
         self.events.emit("transcript", &serde_json::to_value(&event).unwrap_or_default());
-        if !event.is_final {
-            return;
-        }
         let segment = Segment { text: event.text.clone(), timestamp: now_ms(), confidence: event.confidence, speaker: event.speaker, channel: event.channel.clone() };
         let key = segment.channel.clone().unwrap_or_else(|| "all".into());
+        if !event.is_final {
+            self.state.lock().unwrap().live.insert(key, segment);
+            return;
+        }
         let close = {
             let mut st = self.state.lock().unwrap();
+            st.live.remove(&key);
             st.segments.push(segment.clone());
             let pending = st.pending.entry(key.clone()).or_default();
             pending.push(segment);
@@ -498,6 +520,7 @@ impl RecordingSession {
             let mut st = self.state.lock().unwrap();
             st.generation += 1;
             st.reconnect_pending = false;
+            st.live.clear();
             st.started_at = None;
             st.notice = None;
             st.socket.take()
@@ -523,10 +546,10 @@ impl RecordingSession {
 
 impl SessionView for RecordingSession {
     fn transcript_text(&self) -> String {
-        self.transcript()
+        self.transcript_so_far()
     }
     fn last_utterance(&self) -> Option<Utterance> {
-        self.last()
+        self.last_so_far()
     }
 }
 
@@ -618,6 +641,45 @@ mod tests {
         assert_eq!(meetings.list().len(), 1);
         assert_eq!(session.status(), "idle");
         assert!(!s.is_open());
+    }
+
+    /// Words still being heard (grey in the panel): not final yet.
+    fn hearing(socket: &FakeSocket, text: &str, channel: &str) {
+        (socket.sink)(SocketEvent::Transcript(TranscriptEvent { text: text.into(), is_final: false, speech_final: false, confidence: 1.0, speaker: None, channel: Some(channel.into()) }));
+    }
+
+    #[tokio::test]
+    async fn chat_reads_the_words_still_being_heard() {
+        let (session, socket, _m) = setup();
+        let chat: Arc<dyn SessionView> = session.clone();
+        session.start().await.unwrap();
+        let s = socket.lock().unwrap().clone().unwrap();
+        said(&s, "Hi, thanks for coming.", "them", true);
+        hearing(&s, "How would you", "them");
+        hearing(&s, "How would you test a pipeline", "them");
+        assert_eq!(chat.transcript_text(), "Them: Hi, thanks for coming. How would you test a pipeline");
+        assert_eq!(session.transcript(), "Them: Hi, thanks for coming.", "what is saved holds final text only");
+        said(&s, "How would you test a pipeline?", "them", true);
+        assert_eq!(chat.transcript_text(), "Them: Hi, thanks for coming. How would you test a pipeline?");
+        hearing(&s, "Take your", "them");
+        session.finish().await.unwrap();
+        assert!(!chat.transcript_text().contains("Take your"), "nothing is being heard once the session ends");
+    }
+
+    #[tokio::test]
+    async fn answering_takes_the_words_still_being_heard() {
+        let (session, socket, _m) = setup();
+        let chat: Arc<dyn SessionView> = session.clone();
+        session.start().await.unwrap();
+        let s = socket.lock().unwrap().clone().unwrap();
+        said(&s, "Hi, thanks for coming.", "them", true);
+        said(&s, "So tell me,", "them", false); // a long utterance: its first part is final, the rest is not
+        hearing(&s, "how would you test a pipeline", "them");
+        let last = chat.last_utterance().unwrap();
+        assert_eq!(last.text, "So tell me, how would you test a pipeline");
+        assert_eq!(last.channel.as_deref(), Some("them"));
+        said(&s, "how would you test a pipeline?", "them", true);
+        assert_eq!(chat.last_utterance().unwrap().text, "So tell me, how would you test a pipeline?");
     }
 
     #[tokio::test]
